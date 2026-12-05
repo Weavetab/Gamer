@@ -6,14 +6,21 @@ import { fileURLToPath } from "node:url";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-function makeFakeSession({ vp = { w: 1000, h: 500 }, pointerLocked = false, canvasRect = { x: 100, y: 50, w: 800, h: 400 } } = {}) {
+function makeFakeSession({ vp = { w: 1000, h: 500, zoom: 1 }, pointerLocked = false, canvasRect = { x: 100, y: 50, w: 800, h: 400 } } = {}) {
   const events = [];
   let frameSeq = 0;
+  let clipQueries = 0;
   const sess = {
     events,
+    get clipQueries() {
+      return clipQueries;
+    },
     Page: {
       async getLayoutMetrics() {
-        return { cssLayoutViewport: { clientWidth: vp.w, clientHeight: vp.h } };
+        return {
+          cssLayoutViewport: { clientWidth: vp.w, clientHeight: vp.h },
+          cssVisualViewport: { zoom: vp.zoom ?? 1 },
+        };
       },
       async captureScreenshot(opts) {
         frameSeq++;
@@ -38,6 +45,7 @@ function makeFakeSession({ vp = { w: 1000, h: 500 }, pointerLocked = false, canv
           return { result: { value: undefined } };
         }
         if (expression.includes("getBoundingClientRect") && expression.includes('"canvas"')) {
+          clipQueries++;
           return { result: { value: canvasRect } };
         }
         if (expression.includes("innerText || el.textContent")) {
@@ -55,7 +63,7 @@ test("package.json and weavetab.json match @weavetab/plugin-gamer v2.0.0 contrac
   const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, "weavetab.json"), "utf8"));
 
   assert.equal(pkg.name, "@weavetab/plugin-gamer");
-  assert.equal(pkg.version, "0.1.0");
+  assert.equal(pkg.version, "1.0.0");
   assert.equal(pkg.dependencies["@weavetab/gate"], "^2.0.0");
   assert.equal(pkg.dependencies["@weavetab/sdk"], "^2.6.4");
   assert.equal(pkg.engines.node, ">=20.19.0");
@@ -133,10 +141,10 @@ test("InputController diffs held keys, handles drag/look, and releases all on cl
   assert.equal(lockMoves.length, 2);
 });
 
-test("resolveClip scales normalized rects and queries selector rects", async () => {
+test("resolveClip scales normalized rects, query rects, and zoom", async () => {
   const { resolveClip } = await import("../dist/gate.js");
   const sess = makeFakeSession({ canvasRect: { x: 50, y: 40, w: 600, h: 300 } });
-  const vp = { width: 1000, height: 500 };
+  const vp = { width: 1000, height: 500, zoom: 1 };
 
   assert.deepEqual(await resolveClip(sess, { x: 0.1, y: 0.2, w: 0.5, h: 0.4 }, vp), {
     x: 100,
@@ -151,6 +159,15 @@ test("resolveClip scales normalized rects and queries selector rects", async () 
     y: 40,
     width: 600,
     height: 300,
+    scale: 1,
+  });
+
+  const zoomedVp = { width: 2000, height: 966, zoom: 0.8 };
+  assert.deepEqual(await resolveClip(sess, "canvas", zoomedVp), {
+    x: 40,
+    y: 32,
+    width: 480,
+    height: 240,
     scale: 1,
   });
 });
@@ -350,4 +367,81 @@ test("runPlaybook enforces cooldown_ms, yield_on_low_conf, and releases keys on 
     sess3.events.filter((e) => e.kind === "key" && e.code === "KeyW").map((e) => e.type),
     ["keyDown", "keyUp"]
   );
+});
+
+test("parseListArg and parseRules handle Windows quote stripping, DSL shorthand, and files", async () => {
+  const os = await import("node:os");
+  const { parseListArg } = await import("../dist/index.js");
+  const { parseRules } = await import("../dist/loop.js");
+
+  assert.deepEqual(parseListArg("[red warning box, green square field, pause menu]"), [
+    "red warning box",
+    "green square field",
+    "pause menu",
+  ]);
+  assert.deepEqual(parseListArg('["a","b"]'), ["a", "b"]);
+
+  const dsl = parseRules(
+    "path open => hold:w+Space ; hit => tap:e:80 ; menu => click:right:0.5,0.5 ; move => drag:0.2,0.5->0.8,0.5 ; turn => look:90,-20 ; wait => idle ; done => yield"
+  );
+  assert.equal(dsl.length, 7);
+  assert.deepEqual(dsl[0].do, { type: "hold", keys: ["w", "Space"] });
+  assert.deepEqual(dsl[1].do, { type: "tap", keys: ["e"], hold_ms: 80 });
+  assert.deepEqual(dsl[2].do, { type: "click", button: "right", x: 0.5, y: 0.5 });
+  assert.deepEqual(dsl[3].do, { type: "drag", x1: 0.2, y1: 0.5, x2: 0.8, y2: 0.5 });
+  assert.deepEqual(dsl[4].do, { type: "look", dx: 90, dy: -20 });
+  assert.deepEqual(dsl[5].do, { type: "idle" });
+  assert.equal(dsl[6].yield, true);
+
+  const tmpFile = path.join(os.tmpdir(), `gamer-test-${Date.now()}.json`);
+  fs.writeFileSync(tmpFile, JSON.stringify([{ when: "ready", do: { type: "idle" } }]));
+  try {
+    assert.equal(parseRules(`@${tmpFile}`)[0].when, "ready");
+    assert.equal(parseRules(undefined, tmpFile)[0].when, "ready");
+  } finally {
+    fs.unlinkSync(tmpFile);
+  }
+});
+
+test("vision mode folds stop_if into decide() once and caches selector clip per burst", async () => {
+  const { runPlaybook } = await import("../dist/loop.js");
+  const sess = makeFakeSession();
+  let decideCalls = 0;
+
+  const mockGate = {
+    decide(_input, choices) {
+      decideCalls++;
+      assert.ok(choices.includes("white pause menu"));
+      const choice = decideCalls === 2 ? "white pause menu" : "green field";
+      return {
+        choice,
+        confidence: 0.95,
+        scores: choices.map((label) => ({ label, score: label === choice ? 0.95 : 0.05 })),
+        cached: false,
+        latencyMs: 4,
+      };
+    },
+    yesNo() {
+      throw new Error("yesNo must not be called in vision stop_if mode");
+    },
+    score() {
+      throw new Error("unused");
+    },
+  };
+
+  const out = await runPlaybook(
+    sess,
+    {
+      rules: [{ when: "green field", do: { type: "hold", keys: ["w"] } }],
+      clip: "canvas",
+      stop_if: "white pause menu",
+      steps: 5,
+      interval_ms: 50,
+    },
+    { gate: mockGate }
+  );
+
+  assert.equal(out.stopped_reason, "stop_if");
+  assert.equal(out.ticks, 2);
+  assert.equal(sess.clipQueries, 1);
 });

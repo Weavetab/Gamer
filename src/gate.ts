@@ -9,6 +9,7 @@ export interface GateLike {
 export interface Viewport {
   width: number;
   height: number;
+  zoom: number;
 }
 
 export interface ClipRect {
@@ -19,6 +20,14 @@ export interface ClipRect {
 }
 
 export type ClipSpec = string | ClipRect;
+
+export interface CdpClip {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scale: number;
+}
 
 let gatePromise: Promise<GateLike> | null = null;
 
@@ -37,26 +46,32 @@ export async function getGate(cfg?: GateConfig): Promise<GateLike> {
 
 export async function getViewport(sess: any): Promise<Viewport> {
   const layout = await sess?.Page?.getLayoutMetrics?.().catch(() => null);
+  const zoom = Number(layout?.cssVisualViewport?.zoom) || 1;
   const vp = layout?.cssLayoutViewport || layout?.layoutViewport || layout?.visualViewport;
   if (vp?.clientWidth > 0 && vp?.clientHeight > 0) {
-    return { width: Math.round(vp.clientWidth), height: Math.round(vp.clientHeight) };
+    return { width: Math.round(vp.clientWidth), height: Math.round(vp.clientHeight), zoom };
   }
   if (sess?.Runtime?.evaluate) {
     const out = await sess.Runtime.evaluate({
-      expression: "({w: window.innerWidth || 1280, h: window.innerHeight || 720})",
+      expression: "({w: window.innerWidth || 1280, h: window.innerHeight || 720, z: window.devicePixelRatio || 1})",
       returnByValue: true,
     }).catch(() => null);
     const val = out?.result?.value;
-    if (val?.w > 0 && val?.h > 0) return { width: Math.round(val.w), height: Math.round(val.h) };
+    if (val?.w > 0 && val?.h > 0) {
+      return { width: Math.round(val.w), height: Math.round(val.h), zoom: Number(val.z) || 1 };
+    }
   }
-  return { width: 1280, height: 720 };
+  return { width: 1280, height: 720, zoom: 1 };
 }
 
-function clampRect(x: number, y: number, w: number, h: number, vp: Viewport) {
-  const cx = Math.max(0, Math.min(vp.width - 1, Math.round(x)));
-  const cy = Math.max(0, Math.min(vp.height - 1, Math.round(y)));
-  const cw = Math.max(8, Math.min(vp.width - cx, Math.round(w)));
-  const ch = Math.max(8, Math.min(vp.height - cy, Math.round(h)));
+function clampRect(x: number, y: number, w: number, h: number, vp: Viewport, useZoom: boolean): CdpClip {
+  const z = useZoom ? vp.zoom || 1 : 1;
+  const maxW = Math.max(16, Math.round(vp.width * z));
+  const maxH = Math.max(16, Math.round(vp.height * z));
+  const cx = Math.max(0, Math.min(maxW - 8, Math.round(x * z)));
+  const cy = Math.max(0, Math.min(maxH - 8, Math.round(y * z)));
+  const cw = Math.max(8, Math.min(maxW - cx, Math.round(w * z)));
+  const ch = Math.max(8, Math.min(maxH - cy, Math.round(h * z)));
   return { x: cx, y: cy, width: cw, height: ch, scale: 1 };
 }
 
@@ -64,7 +79,7 @@ export async function resolveClip(
   sess: any,
   clip: ClipSpec | undefined,
   vp: Viewport
-): Promise<{ x: number; y: number; width: number; height: number; scale: number } | undefined> {
+): Promise<CdpClip | undefined> {
   if (!clip) return undefined;
 
   if (typeof clip === "string") {
@@ -83,11 +98,13 @@ export async function resolveClip(
       }
       if (!el) return null;
       const r = el.getBoundingClientRect();
-      return (r.width >= 8 && r.height >= 8) ? { x: r.left, y: r.top, w: r.width, h: r.height } : null;
+      return (r.width >= 8 && r.height >= 8)
+        ? { x: r.left + (window.scrollX || 0), y: r.top + (window.scrollY || 0), w: r.width, h: r.height }
+        : null;
     })(${JSON.stringify(clip)})`;
     const out = await sess.Runtime.evaluate({ expression: expr, returnByValue: true }).catch(() => null);
     const r = out?.result?.value;
-    return r ? clampRect(r.x, r.y, r.w, r.h, vp) : undefined;
+    return r ? clampRect(r.x, r.y, r.w, r.h, vp, true) : undefined;
   }
 
   const normalized = clip.x >= 0 && clip.y >= 0 && clip.x <= 1 && clip.y <= 1 && clip.w <= 1 && clip.h <= 1;
@@ -95,19 +112,22 @@ export async function resolveClip(
   const y = normalized ? clip.y * vp.height : clip.y;
   const w = normalized ? clip.w * vp.width : clip.w;
   const h = normalized ? clip.h * vp.height : clip.h;
-  return clampRect(x, y, w, h, vp);
+  return clampRect(x, y, w, h, vp, true);
 }
 
 export async function captureFrame(
   sess: any,
-  opts: { quality?: number; clip?: ClipSpec; viewport?: Viewport } = {}
+  opts: { quality?: number; clip?: ClipSpec; resolvedClip?: CdpClip; viewport?: Viewport } = {}
 ): Promise<{ buffer: Buffer; base64: string }> {
   if (!sess?.Page?.captureScreenshot) {
     throw new Error("active CDP session does not expose Page.captureScreenshot");
   }
-  const vp = opts.viewport ?? (await getViewport(sess));
   const quality = Math.min(95, Math.max(25, Math.round(opts.quality ?? 65)));
-  const cdpClip = await resolveClip(sess, opts.clip, vp);
+  let cdpClip = opts.resolvedClip;
+  if (!cdpClip && opts.clip) {
+    const vp = opts.viewport ?? (await getViewport(sess));
+    cdpClip = await resolveClip(sess, opts.clip, vp);
+  }
   const res = await sess.Page.captureScreenshot({
     format: "jpeg",
     quality,

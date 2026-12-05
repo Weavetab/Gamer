@@ -1,6 +1,6 @@
 {
   "name": "@weavetab/plugin-gamer",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Official Weavetab local-vision real-time controller plugin powered by Weavetab Gate v2.0 — CLI-first bounded burst playbooks, MCP parity, and universal CDP input for browser and Electron apps.",
   "type": "module",
   "main": "dist/index.js",

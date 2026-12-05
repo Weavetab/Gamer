@@ -5,10 +5,11 @@ import {
   getGate,
   getViewport,
   readSelectorText,
+  resolveClip,
   type ClipSpec,
   type GateLike,
 } from "./gate.js";
-import { describeAction, focusTarget, InputController, type GameAction } from "./input.js";
+import { describeAction, focusTarget, InputController, type GameAction, type MouseButton } from "./input.js";
 
 export interface PlayRule {
   when: string;
@@ -19,7 +20,8 @@ export interface PlayRule {
 }
 
 export interface PlaybookArgs {
-  rules: PlayRule[] | string;
+  rules?: PlayRule[] | string;
+  rules_file?: string;
   steps?: number;
   max_ms?: number;
   interval_ms?: number;
@@ -61,15 +63,96 @@ const VALID_ACTIONS = new Set(["hold", "tap", "click", "mouse_hold", "drag", "lo
 const MAX_SPANS = 60;
 const HEARTBEAT_MS = 2000;
 
-export function parseRules(raw: PlayRule[] | string): PlayRule[] {
+function parseDslAction(spec: string): GameAction {
+  const s = spec.trim();
+  const [rawKind, p1 = "", p2 = ""] = s.split(":").map((x) => x.trim());
+  const kind = rawKind.toLowerCase();
+  const splitKeys = (k: string) => k.split(/[+,]/).map((x) => x.trim()).filter(Boolean);
+  const parsePair = (p: string) => p.split(",").map((x) => Number(x.trim()));
+  const asBtn = (v: string): MouseButton | undefined =>
+    v === "left" || v === "right" || v === "middle" ? v : undefined;
+
+  if (kind === "idle") return { type: "idle" };
+  if (kind === "yield") return { type: "yield" };
+  if (kind === "hold") {
+    const keys = splitKeys(p1);
+    if (!keys.length) throw new Error(`DSL hold requires keys: "${s}"`);
+    return { type: "hold", keys };
+  }
+  if (kind === "tap") {
+    const keys = splitKeys(p1);
+    if (!keys.length) throw new Error(`DSL tap requires keys: "${s}"`);
+    const hold_ms = p2 ? Number(p2) : undefined;
+    return { type: "tap", keys, ...(hold_ms && Number.isFinite(hold_ms) ? { hold_ms } : {}) };
+  }
+  if (kind === "click" || kind === "mouse_hold") {
+    let button = asBtn(p1);
+    let coords = button ? p2 : p1;
+    let x: number | undefined;
+    let y: number | undefined;
+    if (coords && coords.includes(",")) {
+      const [nx, ny] = parsePair(coords);
+      if (Number.isFinite(nx) && Number.isFinite(ny)) {
+        x = nx;
+        y = ny;
+      }
+    }
+    return kind === "mouse_hold" ? { type: "mouse_hold", button, x, y } : { type: "click", button, x, y };
+  }
+  if (kind === "drag") {
+    const [a, b] = p1.split("->").map((x) => x.trim());
+    const [x1, y1] = parsePair(a || "");
+    const [x2, y2] = parsePair(b || "");
+    if (![x1, y1, x2, y2].every(Number.isFinite)) throw new Error(`DSL drag expects x1,y1->x2,y2: "${s}"`);
+    const btn = asBtn(p2);
+    return { type: "drag", x1, y1, x2, y2, ...(btn && btn !== "middle" ? { button: btn } : {}) };
+  }
+  if (kind === "look") {
+    const [dx, dy] = parsePair(p1);
+    if (!Number.isFinite(dx) || !Number.isFinite(dy)) throw new Error(`DSL look expects dx,dy: "${s}"`);
+    const steps = p2 ? Number(p2) : undefined;
+    return { type: "look", dx, dy, ...(steps && Number.isFinite(steps) ? { steps } : {}) };
+  }
+  throw new Error(`unsupported DSL action "${s}"`);
+}
+
+function parseDslRules(src: string): PlayRule[] {
+  const parts = src.split(/[;|]/).map((s) => s.trim()).filter(Boolean);
+  return parts.map((part, idx) => {
+    const m = /^(.+?)(?:=>|->)(.+)$/.exec(part);
+    if (!m) throw new Error(`DSL rule #${idx + 1} must use '<when> => <action>': "${part}"`);
+    const doAct = parseDslAction(m[2]);
+    return { when: m[1].trim(), do: doAct, yield: doAct.type === "yield" };
+  });
+}
+
+export function parseRules(raw?: PlayRule[] | string, rulesFile?: string): PlayRule[] {
   let list: unknown = raw;
-  if (typeof raw === "string") {
-    try {
-      list = JSON.parse(raw);
-    } catch (e: any) {
-      throw new Error(`invalid rules JSON: ${e?.message || e}`);
+
+  const fileRef =
+    rulesFile?.trim() ||
+    (typeof raw === "string" && raw.trim().startsWith("@") ? raw.trim().slice(1).trim() : "");
+
+  if (fileRef) {
+    const abs = path.resolve(fileRef);
+    const content = fs.readFileSync(abs, "utf8");
+    const parsed = JSON.parse(content);
+    list = Array.isArray(parsed) ? parsed : parsed?.rules;
+  } else if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("[")) {
+      try {
+        list = JSON.parse(trimmed);
+      } catch (e: any) {
+        throw new Error(`invalid rules JSON: ${e?.message || e}`);
+      }
+    } else if (trimmed.includes("=>") || trimmed.includes("->")) {
+      list = parseDslRules(trimmed);
+    } else {
+      throw new Error("rules string must be JSON array, @file path, or '<when> => <action>' DSL");
     }
   }
+
   if (!Array.isArray(list) || list.length < 1 || list.length > 32) {
     throw new Error("rules must contain between 1 and 32 entries");
   }
@@ -84,7 +167,7 @@ export function parseRules(raw: PlayRule[] | string): PlayRule[] {
       when: r.when.trim(),
       do: r.do as GameAction,
       min_conf: r.min_conf,
-      yield: Boolean(r.yield),
+      yield: Boolean(r.yield || r.do.type === "yield"),
       cooldown_ms: r.cooldown_ms,
     };
   });
@@ -112,7 +195,7 @@ export async function runPlaybook(
     };
   } = {}
 ): Promise<PlaybookResult> {
-  const rules = parseRules(args.rules);
+  const rules = parseRules(args.rules, args.rules_file);
   const gate = opts.gate ?? (await getGate());
   const cfg = opts.defaultConfig ?? {};
 
@@ -125,6 +208,7 @@ export async function runPlaybook(
   const quality = Math.round(clamp(args.quality ?? cfg.jpegQuality ?? 65, 25, 95));
 
   const vp = await getViewport(sess);
+  const resolvedClip = args.clip ? await resolveClip(sess, args.clip, vp) : undefined;
   await focusTarget(sess, args.focus);
 
   const input = new InputController();
@@ -132,6 +216,9 @@ export async function runPlaybook(
   let truncated = false;
   const lastFired = new Map<number, number>();
   const choices = rules.map((r) => r.when);
+  const stopIf = args.stop_if?.trim() || "";
+  const visionStopFolded = Boolean(!args.text_selector && stopIf);
+  const visionChoices = visionStopFolded && !choices.includes(stopIf) ? [...choices, stopIf] : choices;
 
   let ticks = 0;
   let lowConfStreak = 0;
@@ -205,15 +292,16 @@ export async function runPlaybook(
 
       const payload: string | Buffer = args.text_selector
         ? await readSelectorText(sess, args.text_selector)
-        : (await captureFrame(sess, { quality, clip: args.clip, viewport: vp })).buffer;
+        : (await captureFrame(sess, { quality, resolvedClip, viewport: vp })).buffer;
 
       ticks++;
       const nowRel = Date.now() - t0;
 
-      if (args.stop_if && ticks % stopCheckEvery === 0) {
-        const guard = gate.yesNo(payload, args.stop_if);
+      // In text mode use calibrated NLI yesNo(); in vision mode stop_if folds into decide() below for speed & accuracy.
+      if (args.text_selector && stopIf && ticks % stopCheckEvery === 0) {
+        const guard = gate.yesNo(payload, stopIf);
         if (guard.answer && guard.confidence >= stopConf) {
-          recordSpan(nowRel, `stop_if: ${args.stop_if}`, "yield", guard.confidence);
+          recordSpan(nowRel, `stop_if: ${stopIf}`, "yield", guard.confidence);
           stoppedReason = "stop_if";
           break;
         }
@@ -222,14 +310,29 @@ export async function runPlaybook(
       let matchedIdx = -1;
       let conf = 0;
 
-      if (rules.length === 1) {
+      if (!visionStopFolded && rules.length === 1) {
         const yn = gate.yesNo(payload, rules[0].when);
         conf = yn.probability;
         if (yn.answer) matchedIdx = 0;
       } else {
-        const dec = gate.decide(payload, choices);
+        const evalChoices = visionStopFolded ? visionChoices : choices;
+        const dec = gate.decide(payload, evalChoices);
         conf = dec.confidence;
-        matchedIdx = rules.findIndex((r) => r.when === dec.choice);
+        if (visionStopFolded && dec.choice === stopIf) {
+          if (conf >= stopConf) {
+            recordSpan(nowRel, `stop_if: ${stopIf}`, "yield", conf);
+            stoppedReason = "stop_if";
+            break;
+          }
+          // Fall back to highest-scoring real rule if stop_if won below stopConf
+          const nextBest = dec.scores?.find((s) => s.label !== stopIf && choices.includes(s.label));
+          if (nextBest) {
+            conf = nextBest.score;
+            matchedIdx = rules.findIndex((r) => r.when === nextBest.label);
+          }
+        } else {
+          matchedIdx = rules.findIndex((r) => r.when === dec.choice);
+        }
       }
 
       const rule = matchedIdx >= 0 ? rules[matchedIdx] : undefined;
@@ -280,7 +383,7 @@ export async function runPlaybook(
   let lastFrameBase64: string | undefined;
 
   if (args.return_frame || args.save_frame) {
-    const snap = await captureFrame(sess, { quality, clip: args.clip, viewport: vp }).catch(() => null);
+    const snap = await captureFrame(sess, { quality, resolvedClip, viewport: vp }).catch(() => null);
     if (snap) {
       if (args.return_frame) lastFrameBase64 = snap.base64;
       if (args.save_frame) {

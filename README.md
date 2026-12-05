@@ -6,6 +6,8 @@ Splits real-time interactive control into two tiers:
 - **AI Agent (LLM Planner)**: Sets mission goals, defines custom `when -> do` Playbooks, reads compact transition timelines and optional final screenshots, and re-plans between bursts.
 - **Gate v2.0 (Local Actor, ~8–12 Hz CPU)**: Captures fast CDP JPEG frames (full viewport, pixel/normalized rect, or selector crop) or HUD text, scores choices/guards locally on CPU with zero LLM tokens, and dispatches keyboard, mouse, drag, or pointer-lock camera inputs across browser tabs and Electron apps.
 
+> **Local Execution & Model Notice:** Installing `@weavetab/plugin-gamer` installs **`@weavetab/gate`** (native Rust + ONNX Runtime binding) and runs decision inference **locally on your computer's CPU**. On first use per modality, `@weavetab/gate` lazily downloads and caches quantized INT8 ONNX weights (`~24.7 MB` vision, `~61.3 MB` text; `~86 MB` combined, Apache-2.0 / MIT derived weights) to `~/.cache/weavetab-gate/` (or `%LOCALAPPDATA%\weavetab-gate`, overridable via `WEAVETAB_GATE_CACHE`). All screenshots, text, and decisions stay local on your machine. Uses Chrome DevTools Protocol (`cdp.screenshot`, `cdp.input`, `cdp.evaluate`) — use only on sites, games, or apps you own or have permission to automate.
+
 ## Install
 
 ```bash
@@ -16,20 +18,23 @@ Requires Node.js `>=20.19.0` and `@weavetab/sdk ^2.6.4`.
 
 ## CLI Commands (Recommended for Live Streaming)
 
-`weavetab plugin use gamer run` prints one compact line only when the active state or action changes (plus a 2 s heartbeat when unchanged), avoiding context bloat:
+`weavetab plugin use gamer run` prints one compact line only when the active state or action changes (plus a 2 s heartbeat when unchanged), avoiding context bloat. Both compact shell-safe DSL shorthand and `--rules_file` / JSON work out of the box:
 
 ```bash
 weavetab plugin use gamer run \
-  --rules '[{"when":"clear path ahead","do":{"type":"hold","keys":["w"]}},{"when":"obstacle directly ahead","do":{"type":"tap","keys":["Space"]}}]' \
+  --rules "clear green field => hold:w ; red warning box => tap:Space" \
   --clip canvas \
   --steps 40 \
-  --stop_if "a pause menu or round-over screen is visible"
+  --stop_if "white pause menu"
+
+# or load from JSON file:
+weavetab plugin use gamer run --rules_file playbook.json --clip canvas --save_frame last.jpg
 ```
 
 Single-frame calibration & direct input:
 
 ```bash
-weavetab plugin use gamer decide --choices '["ready to act","waiting","menu open"]' --clip canvas
+weavetab plugin use gamer decide --choices "ready to act,waiting,menu open" --clip canvas
 weavetab plugin use gamer act --type drag --x1 0.35 --y1 0.72 --x2 0.35 --y2 0.52
 ```
 

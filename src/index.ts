@@ -9,17 +9,25 @@ export function sessOf(ctx: any) {
   return ctx?.tab?.session || ctx?.session || ctx;
 }
 
-function parseListArg(val: unknown): string[] | undefined {
+export function parseListArg(val: unknown): string[] | undefined {
   if (val === undefined) return undefined;
-  if (Array.isArray(val)) return val.map(String);
+  if (Array.isArray(val)) return val.map((x) => String(x).trim()).filter(Boolean);
   if (typeof val === "string") {
-    const trimmed = val.trim();
+    let trimmed = val.trim();
     if (!trimmed) return undefined;
     if (trimmed.startsWith("[")) {
-      const parsed = JSON.parse(trimmed);
-      if (Array.isArray(parsed)) return parsed.map(String);
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) return parsed.map((x) => String(x).trim()).filter(Boolean);
+      } catch {
+        // Recover from Windows cmd/PowerShell stripping inner double quotes inside `[a, b, c]`
+        trimmed = trimmed.slice(1, trimmed.endsWith("]") ? -1 : undefined);
+      }
     }
-    return trimmed.split(",").map((s) => s.trim()).filter(Boolean);
+    return trimmed
+      .split(",")
+      .map((s) => s.trim().replace(/^["']|["']$/g, "").trim())
+      .filter(Boolean);
   }
   return undefined;
 }
@@ -41,15 +49,19 @@ const RuleSchema = z.object({
 });
 
 const PlayShape = {
-  rules: z.union([z.array(RuleSchema), z.string()]).describe("Playbook rules array or JSON string mapping 'when' to 'do'."),
+  rules: z
+    .union([z.array(RuleSchema), z.string()])
+    .optional()
+    .describe("Playbook rules array, '@file' path, JSON string, or DSL ('<when> => hold:w ; <when2> => yield')."),
+  rules_file: z.string().optional().describe("Path to a JSON playbook file containing a rules array."),
   steps: z.number().optional().describe("Max decision ticks (1-200, default 30)."),
   max_ms: z.number().optional().describe("Max burst duration in ms (200-30000, default 6000)."),
   interval_ms: z.number().optional().describe("Loop interval in ms (50-2000, default 100)."),
   min_conf: z.number().optional().describe("Minimum Gate confidence (0-1, default 0.45)."),
   yield_on_low_conf: z.number().optional().describe("Stop after N consecutive low-confidence ticks."),
-  stop_if: z.string().optional().describe("Optional Gate yes/no interrupt condition."),
+  stop_if: z.string().optional().describe("Visual label (vision) or declarative statement (text_selector) that stops the burst."),
   stop_conf: z.number().optional().describe("Confidence threshold for stop_if (default 0.65)."),
-  stop_check_every: z.number().optional().describe("Evaluate stop_if every N ticks (default 1)."),
+  stop_check_every: z.number().optional().describe("Evaluate text stop_if every N ticks (default 1)."),
   clip: ClipSchema,
   text_selector: z.string().optional().describe("Optional DOM selector to evaluate via Gate text NLI instead of vision."),
   focus: z.union([z.string(), z.boolean()]).optional().describe("Selector to focus before burst, or false to skip."),
@@ -58,7 +70,7 @@ const PlayShape = {
 
 const DecideShape = {
   choices: z.union([z.array(z.string()), z.string()]).optional().describe("2-64 candidate labels."),
-  ask: z.string().optional().describe("Declarative statement for Gate yesNo."),
+  ask: z.string().optional().describe("Declarative claim (text_selector) or visual phrase (vision) for Gate yesNo."),
   levels: z.union([z.array(z.string()), z.string()]).optional().describe("2-64 ordered rubric levels."),
   clip: ClipSchema,
   text_selector: z.string().optional().describe("Optional DOM selector for text NLI instead of vision."),
@@ -148,31 +160,34 @@ async function runSingleAction(sess: any, args: any) {
   const input = new InputController();
   try {
     await input.exec(sess, act, vp);
-    // standalone single hold/mouse_hold holds briefly then releases so keys never stay stuck
     if (act.type === "hold" || act.type === "mouse_hold") {
       await new Promise((r) => setTimeout(r, Math.min(5000, Math.max(20, args.hold_ms ?? 300))));
     }
   } finally {
     await input.releaseAll(sess).catch(() => {});
   }
-  return { ok: true, action: act.type, viewport: vp };
+  return { ok: true, action: act.type, viewport: { width: vp.width, height: vp.height } };
 }
 
 const runCommand = defineCommand({
   name: "run",
   description: "Run a bounded real-time Gate v2.0 vision/NLI playbook loop and stream transition-only progress lines to stdout.",
-  usage: "weavetab plugin use gamer run --rules '[{\"when\":\"...\",\"do\":{\"type\":\"hold\",\"keys\":[\"w\"]}}]' [--steps 30] [--clip canvas]",
+  usage: "weavetab plugin use gamer run --rules \"clear path => hold:w ; menu visible => yield\" [--clip canvas] [--steps 30] [--stop_if \"pause menu\"]",
   requiresSession: true,
   schema: {
     ...PlayShape,
     save_frame: z.string().optional().describe("Optional path to save the final JPEG frame."),
   },
   handler: async (args: any, ctx: any) => {
-    const res = await runPlaybook(sessOf(ctx), { ...args, rules: parseRules(args.rules), return_frame: false }, {
-      attachSigint: true,
-      defaultConfig: ctx?.config,
-      onLine: (line) => process.stdout.write(line + "\n"),
-    });
+    const res = await runPlaybook(
+      sessOf(ctx),
+      { ...args, rules: parseRules(args.rules, args.rules_file), return_frame: false },
+      {
+        attachSigint: true,
+        defaultConfig: ctx?.config,
+        onLine: (line) => process.stdout.write(line + "\n"),
+      }
+    );
     return res;
   },
 });
@@ -180,7 +195,7 @@ const runCommand = defineCommand({
 const decideCommand = defineCommand({
   name: "decide",
   description: "Capture a single frame (or selector text) and evaluate Gate v2.0 decide, yes/no, or ordered score.",
-  usage: "weavetab plugin use gamer decide --choices '[\"a\",\"b\"]' | --ask \"...\" | --levels '[\"low\",\"high\"]' [--clip canvas]",
+  usage: "weavetab plugin use gamer decide --choices \"label1,label2\" | --ask \"declarative claim\" | --levels \"low,high\" [--clip canvas]",
   requiresSession: true,
   schema: {
     ...DecideShape,
@@ -201,7 +216,7 @@ const decideCommand = defineCommand({
 const actCommand = defineCommand({
   name: "act",
   description: "Dispatch an immediate CDP keyboard, mouse, drag, or camera-look action on the active tab or Electron window.",
-  usage: "weavetab plugin use gamer act --type tap|hold|click|mouse_hold|drag|look --keys '[\"w\"]'",
+  usage: "weavetab plugin use gamer act --type tap|hold|click|mouse_hold|drag|look --keys \"w\"",
   requiresSession: true,
   schema: ActShape,
   handler: async (args: any, ctx: any) => runSingleAction(sessOf(ctx), args),
@@ -209,14 +224,14 @@ const actCommand = defineCommand({
 
 export const gamerPlugin = definePlugin({
   name: "@weavetab/plugin-gamer",
-  version: "0.1.0",
+  version: "1.0.0",
   description:
     "Local-vision real-time controller powered by Weavetab Gate v2.0 — CLI-first bounded burst playbooks, MCP parity, and universal CDP inputs.",
   instructions:
-    "Two-tier Planner-Actor control via Gate v2.0 local ONNX:\n" +
-    "1. Prefer CLI `weavetab plugin use gamer run --rules '[...]'` for real-time transition streaming without context bloat.\n" +
-    "2. Use MCP `gamer_play` when you want the final JPEG frame returned inline to re-plan.\n" +
-    "3. Calibrate labels with `gamer_decide` / `decide`; dispatch manual inputs with `gamer_act` / `act`.",
+    "Two-tier Planner-Actor control via Gate v2.0 local ONNX (~8-12 Hz CPU, zero tokens):\n" +
+    "1. Prefer CLI `weavetab plugin use gamer run --rules \"when1 => hold:w ; when2 => yield\"` (or `--rules_file playbook.json`) for live stdout streaming without context bloat. Use MCP `gamer_play` when you want the final JPEG frame inline.\n" +
+    "2. Keep vision `when`/`stop_if` labels short & visual (e.g. 'red warning box', 'white pause menu'); use declarative statements for `text_selector` NLI (`ask`/`stop_if`).\n" +
+    "3. Calibrate labels with `gamer_decide` / `decide`; dispatch manual inputs (`hold`, `tap`, `click`, `drag`, `look`) with `gamer_act` / `act`.",
   defaultConfig: {
     defaultIntervalMs: 100,
     defaultSteps: 30,
@@ -268,7 +283,7 @@ export const gamerPlugin = definePlugin({
           const returnFrame = args.return_frame !== false;
           const res = await runPlaybook(
             sessOf(rawCtx),
-            { ...args, rules: parseRules(args.rules), return_frame: returnFrame },
+            { ...args, rules: parseRules(args.rules, args.rules_file), return_frame: returnFrame },
             { defaultConfig: rawCtx?.config ?? defaultCfg }
           );
           const { last_frame_base64, ...summary } = res;
@@ -333,15 +348,15 @@ export const gamerPlugin = definePlugin({
           return [
             `Goal: ${args.goal || "interactive control"}`,
             `Viewport: ${vp.width}x${vp.height}`,
-            `1. Calibrate visual labels first with gamer_decide (or \`weavetab plugin use gamer decide --clip canvas\`).`,
-            `2. Run live bursts via CLI \`weavetab plugin use gamer run --rules '[...]' --clip canvas\` for real-time transition logs, or MCP \`gamer_play\` for an inline end-of-burst screenshot.`,
+            `1. Calibrate short visual labels with gamer_decide (or \`weavetab plugin use gamer decide --clip canvas --choices "a,b"\`).`,
+            `2. Run live bursts via CLI \`weavetab plugin use gamer run --rules "a => hold:w ; b => yield" --clip canvas\` or MCP \`gamer_play\`.`,
             `3. Supported do.type values: hold, tap, click, mouse_hold, drag, look, idle, yield.`,
           ].join("\n");
         },
       })
     );
 
-    ctx.logger?.info("@weavetab/plugin-gamer v0.1.0 loaded");
+    ctx.logger?.info("@weavetab/plugin-gamer v1.0.0 loaded");
   },
 });
 
