@@ -1,214 +1,319 @@
-import {
-  definePlugin,
-  defineTool,
-  defineCommand,
-  definePrompt,
-  defineResource,
-  z,
-  type PluginContext,
-} from "@weavetab/sdk";
-import { sessOf, arm } from "./page.js";
-import { tagMap } from "./causal.js";
-import { canvasTool } from "./canvas.js";
-import { reflexTool, statusTool } from "./reflex.js";
-import { autopilotTool } from "./autopilot.js";
-import { readFeed } from "./surface.js";
+import fs from "node:fs";
+import path from "node:path";
+import { defineCommand, definePlugin, definePrompt, defineTool, z, type PluginContext } from "@weavetab/sdk";
+import { captureFrame, getGate, getViewport, readSelectorText, type ClipSpec } from "./gate.js";
+import { focusTarget, InputController, type GameAction } from "./input.js";
+import { parseRules, runPlaybook } from "./loop.js";
 
-const statusCommand = defineCommand({
-  name: "status",
-  description: "Read the in-page realtime probe state, canvas frame counter, and active 60Hz reflex rules.",
-  usage: "weavetab plugin use realtime status [--wait_ms <ms>]",
-  requiresSession: true,
-  schema: {
-    wait_ms: z.number().optional().describe("Block up to wait_ms until active reflexes finish"),
-  },
-  handler: async (args: { wait_ms?: number }, ctx: any) => {
-    const sess = sessOf(ctx);
-    return await statusTool(sess, Number(args.wait_ms || 0));
-  },
+export function sessOf(ctx: any) {
+  return ctx?.tab?.session || ctx?.session || ctx;
+}
+
+function parseListArg(val: unknown): string[] | undefined {
+  if (val === undefined) return undefined;
+  if (Array.isArray(val)) return val.map(String);
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (!trimmed) return undefined;
+    if (trimmed.startsWith("[")) {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) return parsed.map(String);
+    }
+    return trimmed.split(",").map((s) => s.trim()).filter(Boolean);
+  }
+  return undefined;
+}
+
+const ClipSchema = z
+  .union([
+    z.string(),
+    z.object({ x: z.number(), y: z.number(), w: z.number(), h: z.number() }),
+  ])
+  .optional()
+  .describe("CSS selector (e.g. 'canvas') or {x,y,w,h} crop rect (pixels or 0..1 normalized).");
+
+const RuleSchema = z.object({
+  when: z.string(),
+  do: z.record(z.any()),
+  min_conf: z.number().optional(),
+  yield: z.boolean().optional(),
+  cooldown_ms: z.number().optional(),
 });
 
-const reflexClearCommand = defineCommand({
-  name: "reflex-clear",
-  description: "Clear all active 60Hz reflex rules on the active browser tab via CLI.",
-  usage: "weavetab plugin use realtime reflex-clear",
-  requiresSession: true,
-  handler: async (_args: Record<string, never>, ctx: any) => {
-    const sess = sessOf(ctx);
-    return await reflexTool(sess, { action: "clear" });
-  },
-});
+const PlayShape = {
+  rules: z.union([z.array(RuleSchema), z.string()]).describe("Playbook rules array or JSON string mapping 'when' to 'do'."),
+  steps: z.number().optional().describe("Max decision ticks (1-200, default 30)."),
+  max_ms: z.number().optional().describe("Max burst duration in ms (200-30000, default 6000)."),
+  interval_ms: z.number().optional().describe("Loop interval in ms (50-2000, default 100)."),
+  min_conf: z.number().optional().describe("Minimum Gate confidence (0-1, default 0.45)."),
+  yield_on_low_conf: z.number().optional().describe("Stop after N consecutive low-confidence ticks."),
+  stop_if: z.string().optional().describe("Optional Gate yes/no interrupt condition."),
+  stop_conf: z.number().optional().describe("Confidence threshold for stop_if (default 0.65)."),
+  stop_check_every: z.number().optional().describe("Evaluate stop_if every N ticks (default 1)."),
+  clip: ClipSchema,
+  text_selector: z.string().optional().describe("Optional DOM selector to evaluate via Gate text NLI instead of vision."),
+  focus: z.union([z.string(), z.boolean()]).optional().describe("Selector to focus before burst, or false to skip."),
+  quality: z.number().optional().describe("JPEG quality (25-95, default 65)."),
+};
 
-const autopilotCommand = defineCommand({
-  name: "autopilot",
-  description: "Run bounded in-page autopilot toward a goal directly via CLI.",
-  usage: "weavetab plugin use realtime autopilot --goal <text> [--max_steps <n>]",
+const DecideShape = {
+  choices: z.union([z.array(z.string()), z.string()]).optional().describe("2-64 candidate labels."),
+  ask: z.string().optional().describe("Declarative statement for Gate yesNo."),
+  levels: z.union([z.array(z.string()), z.string()]).optional().describe("2-64 ordered rubric levels."),
+  clip: ClipSchema,
+  text_selector: z.string().optional().describe("Optional DOM selector for text NLI instead of vision."),
+  quality: z.number().optional().describe("JPEG quality (25-95, default 65)."),
+};
+
+const ActShape = {
+  type: z.enum(["hold", "tap", "click", "mouse_hold", "drag", "look", "idle", "yield"]).describe("Input action kind."),
+  keys: z.union([z.array(z.string()), z.string()]).optional().describe("Keys for tap/hold."),
+  button: z.enum(["left", "right", "middle"]).optional(),
+  x: z.number().optional(),
+  y: z.number().optional(),
+  x1: z.number().optional(),
+  y1: z.number().optional(),
+  x2: z.number().optional(),
+  y2: z.number().optional(),
+  dx: z.number().optional(),
+  dy: z.number().optional(),
+  steps: z.number().optional(),
+  hold_ms: z.number().optional(),
+  focus: z.union([z.string(), z.boolean()]).optional(),
+};
+
+function buildAction(a: any): GameAction {
+  const keys = parseListArg(a.keys) ?? [];
+  switch (a.type) {
+    case "hold":
+      if (!keys.length) throw new Error("hold action requires non-empty keys");
+      return { type: "hold", keys };
+    case "tap":
+      if (!keys.length) throw new Error("tap action requires non-empty keys");
+      return { type: "tap", keys, hold_ms: a.hold_ms };
+    case "click":
+      return { type: "click", button: a.button, x: a.x, y: a.y, hold_ms: a.hold_ms };
+    case "mouse_hold":
+      return { type: "mouse_hold", button: a.button, x: a.x, y: a.y };
+    case "drag":
+      if (a.x1 == null || a.y1 == null || a.x2 == null || a.y2 == null) {
+        throw new Error("drag requires x1, y1, x2, y2");
+      }
+      return { type: "drag", x1: a.x1, y1: a.y1, x2: a.x2, y2: a.y2, button: a.button, steps: a.steps };
+    case "look":
+      if (a.dx == null || a.dy == null) throw new Error("look requires dx and dy");
+      return { type: "look", dx: a.dx, dy: a.dy, steps: a.steps };
+    case "idle":
+      return { type: "idle" };
+    case "yield":
+      return { type: "yield" };
+    default:
+      throw new Error(`unsupported action type: ${a.type}`);
+  }
+}
+
+async function runDecide(sess: any, args: any, defaultQuality?: number) {
+  const gate = await getGate();
+  let frame: { buffer: Buffer; base64: string } | null = null;
+  let payload: string | Buffer;
+
+  if (args.text_selector) {
+    payload = await readSelectorText(sess, args.text_selector);
+  } else {
+    frame = await captureFrame(sess, { quality: args.quality ?? defaultQuality, clip: args.clip as ClipSpec | undefined });
+    payload = frame.buffer;
+  }
+
+  let result: any;
+  const choices = parseListArg(args.choices);
+  const levels = parseListArg(args.levels);
+
+  if (args.ask) {
+    result = { mode: "yes_no", ...gate.yesNo(payload, args.ask) };
+  } else if (levels?.length) {
+    result = { mode: "score", ...gate.score(payload, levels) };
+  } else if (choices?.length) {
+    result = { mode: "decide", ...gate.decide(payload, choices) };
+  } else {
+    throw new Error("provide one of: choices, ask, or levels");
+  }
+
+  return { result, frame };
+}
+
+async function runSingleAction(sess: any, args: any) {
+  const vp = await getViewport(sess);
+  await focusTarget(sess, args.focus);
+  const act = buildAction(args);
+  const input = new InputController();
+  try {
+    await input.exec(sess, act, vp);
+    // standalone single hold/mouse_hold holds briefly then releases so keys never stay stuck
+    if (act.type === "hold" || act.type === "mouse_hold") {
+      await new Promise((r) => setTimeout(r, Math.min(5000, Math.max(20, args.hold_ms ?? 300))));
+    }
+  } finally {
+    await input.releaseAll(sess).catch(() => {});
+  }
+  return { ok: true, action: act.type, viewport: vp };
+}
+
+const runCommand = defineCommand({
+  name: "run",
+  description: "Run a bounded real-time Gate v2.0 vision/NLI playbook loop and stream transition-only progress lines to stdout.",
+  usage: "weavetab plugin use gamer run --rules '[{\"when\":\"...\",\"do\":{\"type\":\"hold\",\"keys\":[\"w\"]}}]' [--steps 30] [--clip canvas]",
   requiresSession: true,
   schema: {
-    goal: z.string().describe("Natural language click goal"),
-    max_steps: z.number().optional().describe("Maximum click steps (default 5)"),
-    stop_when_text: z.string().optional().describe("Stop when this text appears"),
+    ...PlayShape,
+    save_frame: z.string().optional().describe("Optional path to save the final JPEG frame."),
   },
-  handler: async (args: { goal: string; max_steps?: number; stop_when_text?: string }, ctx: any) => {
-    const sess = sessOf(ctx);
-    return await autopilotTool(sess, {
-      goal: args.goal,
-      max_steps: args.max_steps ?? 5,
-      stop_when_text: args.stop_when_text,
+  handler: async (args: any, ctx: any) => {
+    const res = await runPlaybook(sessOf(ctx), { ...args, rules: parseRules(args.rules), return_frame: false }, {
+      attachSigint: true,
+      defaultConfig: ctx?.config,
+      onLine: (line) => process.stdout.write(line + "\n"),
     });
+    return res;
   },
 });
 
-export const realtimePlugin = definePlugin({
-  name: "@weavetab/plugin-realtime",
-  version: "0.3.0",
+const decideCommand = defineCommand({
+  name: "decide",
+  description: "Capture a single frame (or selector text) and evaluate Gate v2.0 decide, yes/no, or ordered score.",
+  usage: "weavetab plugin use gamer decide --choices '[\"a\",\"b\"]' | --ask \"...\" | --levels '[\"low\",\"high\"]' [--clip canvas]",
+  requiresSession: true,
+  schema: {
+    ...DecideShape,
+    save_frame: z.string().optional().describe("Optional path to write the captured JPEG frame."),
+  },
+  handler: async (args: any, ctx: any) => {
+    const { result, frame } = await runDecide(sessOf(ctx), args, ctx?.config?.jpegQuality);
+    if (args.save_frame && frame) {
+      const abs = path.resolve(args.save_frame);
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, frame.buffer);
+      result.saved_frame = abs;
+    }
+    return result;
+  },
+});
+
+const actCommand = defineCommand({
+  name: "act",
+  description: "Dispatch an immediate CDP keyboard, mouse, drag, or camera-look action on the active tab or Electron window.",
+  usage: "weavetab plugin use gamer act --type tap|hold|click|mouse_hold|drag|look --keys '[\"w\"]'",
+  requiresSession: true,
+  schema: ActShape,
+  handler: async (args: any, ctx: any) => runSingleAction(sessOf(ctx), args),
+});
+
+export const gamerPlugin = definePlugin({
+  name: "@weavetab/plugin-gamer",
+  version: "0.1.0",
   description:
-    "Causal age/proximity tags for browser_map, 60Hz in-page reflex rules, canvas entity sampling and a bounded click loop.",
-  agentsMd: "AGENTS.md",
+    "Local-vision real-time controller powered by Weavetab Gate v2.0 — CLI-first bounded burst playbooks, MCP parity, and universal CDP inputs.",
+  instructions:
+    "Two-tier Planner-Actor control via Gate v2.0 local ONNX:\n" +
+    "1. Prefer CLI `weavetab plugin use gamer run --rules '[...]'` for real-time transition streaming without context bloat.\n" +
+    "2. Use MCP `gamer_play` when you want the final JPEG frame returned inline to re-plan.\n" +
+    "3. Calibrate labels with `gamer_decide` / `decide`; dispatch manual inputs with `gamer_act` / `act`.",
   defaultConfig: {
-    causalWindowMs: 4000,
+    defaultIntervalMs: 100,
+    defaultSteps: 30,
+    minConfidence: 0.45,
+    jpegQuality: 65,
   },
   permissions: {
     cdp: {
       evaluate: true,
+      screenshot: true,
       input: true,
-      reason: "Installs the in-page MutationObserver, hooks Canvas2D/rAF, and dispatches click/key events.",
+      reason:
+        "Captures fast viewport/selector screenshots, reads optional HUD text or canvas focus/pointer-lock state, and dispatches keyboard/mouse/drag/camera inputs.",
     },
     tools: {
       add: true,
-      reason: "Registers realtime_canvas, realtime_reflex, realtime_autopilot, and realtime_status.",
+      reason: "Registers gamer_play, gamer_decide, and gamer_act MCP tools.",
     },
     commands: {
       add: true,
-      reason: "Registers status and reflex-clear CLI commands.",
+      reason: "Registers run, decide, and act CLI commands with live transition streaming.",
     },
     prompts: {
       add: true,
-      reason: "Registers the /realtime_watch prompt utility.",
+      reason: "Registers the /gamer_playbook prompt utility.",
     },
-    resources: {
-      add: true,
-      reason: "Registers the @realtime_feed resource utility.",
-    },
-    hooks: {
-      onBeforeAction: true,
-      onAfterAction: true,
-      reason: "Arms the in-page mutation probe before actions and tags newly added nodes in browser_map output.",
-    },
-    network: {
-      domains: ["127.0.0.1", "localhost"],
-      reason: "Allows realtime_autopilot to query an optional local OpenAI-compatible model endpoint.",
+    config: {
+      read: true,
+      write: true,
+      reason: "Reads default burst interval, step budget, confidence threshold, and JPEG quality.",
     },
   },
-  commands: [statusCommand, reflexClearCommand, autopilotCommand],
+  commands: [runCommand, decideCommand, actCommand],
 
   async onLoad(ctx: PluginContext): Promise<void> {
-    const winMs = typeof ctx.config?.causalWindowMs === "number" ? ctx.config.causalWindowMs : 4000;
-
-    ctx.cli?.registerCommand?.(statusCommand);
-    ctx.cli?.registerCommand?.(reflexClearCommand);
-    ctx.cli?.registerCommand?.(autopilotCommand);
+    const defaultCfg = ctx.config;
 
     ctx.mcp.registerTool(
       defineTool({
-        name: "realtime_canvas",
+        name: "gamer_play",
         description:
-          "Records Canvas2D draw calls across requestAnimationFrame ticks and returns moving/static entities with bounding boxes and px/frame velocity.",
+          "Runs a bounded ~8-12 Hz local Gate v2.0 vision/NLI playbook loop and returns compacted transitions plus an optional final JPEG frame for re-planning.",
         requiresSession: true,
         schema: {
-          action: z.enum(["sample", "attach", "detach"]).optional().describe("sample (default), attach, or detach"),
-          frames: z.number().optional().describe("Frames to sample (2-15, default 6)"),
-        },
-        handler: async (args: { action?: "sample" | "attach" | "detach"; frames?: number }, rawCtx: any) => {
-          const out = await canvasTool(sessOf(rawCtx), {
-            action: args.action || "sample",
-            frames: args.frames,
-          });
-          return { content: [{ type: "text", text: JSON.stringify(out, null, 2) }] };
-        },
-      })
-    );
-
-    ctx.mcp.registerTool(
-      defineTool({
-        name: "realtime_reflex",
-        description:
-          "Registers, removes, lists, or clears in-page 60Hz requestAnimationFrame rules that click or press keys on DOM or Canvas2D triggers without an LLM round-trip.",
-        requiresSession: true,
-        schema: {
-          action: z.enum(["add", "remove", "list", "clear"]).describe("Operation to perform"),
-          id: z.string().optional().describe("Rule identifier"),
-          when: z
-            .object({
-              selector: z.string().optional(),
-              text: z.string().optional(),
-              only_new: z.boolean().optional(),
-              enabled: z.boolean().optional(),
-              canvas: z
-                .object({
-                  names: z.record(z.string(), z.union([z.string(), z.array(z.string())])),
-                  js: z.string(),
-                })
-                .optional(),
-            })
-            .optional(),
-          do: z
-            .object({
-              type: z.enum(["click", "click_xy", "key", "js"]),
-              x: z.number().optional(),
-              y: z.number().optional(),
-              key: z.string().optional(),
-              hold_ms: z.number().optional(),
-              code: z.string().optional(),
-            })
-            .optional(),
-          cooldown_ms: z.number().optional(),
-          max_hits: z.number().optional(),
-          ttl_ms: z.number().optional(),
-          stop_selector: z.string().optional(),
+          ...PlayShape,
+          return_frame: z.boolean().optional().describe("Attach final JPEG frame inline (default true)."),
         },
         handler: async (args: any, rawCtx: any) => {
-          const out = await reflexTool(sessOf(rawCtx), args);
-          return { content: [{ type: "text", text: JSON.stringify(out, null, 2) }] };
+          const returnFrame = args.return_frame !== false;
+          const res = await runPlaybook(
+            sessOf(rawCtx),
+            { ...args, rules: parseRules(args.rules), return_frame: returnFrame },
+            { defaultConfig: rawCtx?.config ?? defaultCfg }
+          );
+          const { last_frame_base64, ...summary } = res;
+          const content: Array<{ type: string; text?: string; data?: string; mimeType?: string }> = [
+            { type: "text", text: JSON.stringify(summary, null, 2) },
+          ];
+          if (returnFrame && last_frame_base64) {
+            content.push({ type: "image", data: last_frame_base64, mimeType: "image/jpeg" });
+          }
+          return { content };
         },
       })
     );
 
     ctx.mcp.registerTool(
       defineTool({
-        name: "realtime_autopilot",
+        name: "gamer_decide",
         description:
-          "Runs a bounded in-page click loop toward a short goal ('accept cookies', 'continue') with causal age/dialog scoring and optional local model pick.",
+          "Evaluates a single live frame (or selector text) using Gate v2.0 decide, yesNo, or score without burning LLM vision tokens.",
         requiresSession: true,
         schema: {
-          goal: z.string().describe("Short natural-language click goal"),
-          max_steps: z.number().optional(),
-          stop_when_selector: z.string().optional(),
-          stop_when_text: z.string().optional(),
-          stop_when_url: z.string().optional(),
-          avoid_labels: z.string().optional(),
-          model_url: z.string().optional(),
-          model: z.string().optional(),
-          model_timeout_ms: z.number().optional(),
+          ...DecideShape,
+          return_frame: z.boolean().optional().describe("Attach captured JPEG frame inline (default false)."),
         },
         handler: async (args: any, rawCtx: any) => {
-          const out = await autopilotTool(sessOf(rawCtx), args);
-          return { content: [{ type: "text", text: JSON.stringify(out, null, 2) }] };
+          const { result, frame } = await runDecide(sessOf(rawCtx), args, rawCtx?.config?.jpegQuality ?? defaultCfg?.jpegQuality);
+          const content: Array<{ type: string; text?: string; data?: string; mimeType?: string }> = [
+            { type: "text", text: JSON.stringify(result, null, 2) },
+          ];
+          if (args.return_frame && frame) {
+            content.push({ type: "image", data: frame.base64, mimeType: "image/jpeg" });
+          }
+          return { content };
         },
       })
     );
 
     ctx.mcp.registerTool(
       defineTool({
-        name: "realtime_status",
-        description:
-          "Returns the live state of the in-page probe, Canvas2D spy, and active 60Hz reflex rules. Optionally waits until reflexes complete.",
+        name: "gamer_act",
+        description: "Dispatches an immediate keyboard, mouse click/hold, drag, or pointer-lock look input via CDP.",
         requiresSession: true,
-        schema: {
-          wait_ms: z.number().optional().describe("Wait up to wait_ms (max 30000) for active reflexes to finish"),
-        },
-        handler: async (args: { wait_ms?: number }, rawCtx: any) => {
-          const out = await statusTool(sessOf(rawCtx), args.wait_ms ?? 0);
+        schema: ActShape,
+        handler: async (args: any, rawCtx: any) => {
+          const out = await runSingleAction(sessOf(rawCtx), args);
           return { content: [{ type: "text", text: JSON.stringify(out, null, 2) }] };
         },
       })
@@ -216,72 +321,29 @@ export const realtimePlugin = definePlugin({
 
     ctx.mcp.registerPrompt(
       definePrompt({
-        name: "realtime_watch",
+        name: "gamer_playbook",
         description:
-          "Snapshot live DOM mutations, active reflexes, and Canvas2D entities, then guide the agent to wire a 60Hz reflex rule.",
+          "Inspect viewport dimensions and active canvas bounds, then guide writing a Playbook rule set for CLI `run` or MCP `gamer_play`.",
         arguments: {
-          goal: z.string().describe("What the reflex should watch for and do"),
-          mode: z.enum(["auto", "dom", "canvas"]).optional().describe("Trigger mode (default: auto)"),
+          goal: z.string().optional().describe("Short description of the interactive task or mission"),
         },
-        handler: async (args: { goal: string; mode?: string }, rawCtx: any) => {
-          const feed = await readFeed(sessOf(rawCtx), winMs);
+        handler: async (args: { goal?: string }, rawCtx: any) => {
+          const sess = sessOf(rawCtx);
+          const vp = await getViewport(sess);
           return [
-            `Goal: ${args.goal}`,
-            `Mode: ${args.mode || "auto"}`,
-            `Live feed: ${JSON.stringify(feed)}`,
-            `Use realtime_canvas, realtime_reflex, and realtime_status to arm and verify the rule.`,
+            `Goal: ${args.goal || "interactive control"}`,
+            `Viewport: ${vp.width}x${vp.height}`,
+            `1. Calibrate visual labels first with gamer_decide (or \`weavetab plugin use gamer decide --clip canvas\`).`,
+            `2. Run live bursts via CLI \`weavetab plugin use gamer run --rules '[...]' --clip canvas\` for real-time transition logs, or MCP \`gamer_play\` for an inline end-of-burst screenshot.`,
+            `3. Supported do.type values: hold, tap, click, mouse_hold, drag, look, idle, yield.`,
           ].join("\n");
         },
       })
     );
 
-    ctx.mcp.registerResource(
-      defineResource({
-        name: "realtime_canvas_feed",
-        uri: "realtime://canvas",
-        description:
-          "Live snapshot of Canvas2D draw counts, rAF frame rate, and active moving entity bounding boxes.",
-        mimeType: "application/json",
-        read: async (_uri: string, _vars: Record<string, string | string[]>, rawCtx: any) => {
-          const sess = sessOf(rawCtx);
-          const canvasData = await canvasTool(sess, { action: "sample", frames: 3 });
-          return JSON.stringify(canvasData, null, 2);
-        },
-      })
-    );
-
-    ctx.mcp.registerResource(
-      defineResource({
-        name: "realtime_feed",
-        uri: "realtime://feed",
-        description:
-          "Live snapshot of newly mutated DOM elements (with click distance), active 60Hz reflex rules, and tracked Canvas2D entities.",
-        mimeType: "application/json",
-        read: async (_uri: string, _vars: Record<string, string | string[]>, rawCtx: any) => {
-          const feed = await readFeed(sessOf(rawCtx), winMs);
-          return JSON.stringify(feed, null, 2);
-        },
-      })
-    );
-
-    ctx.logger?.info("@weavetab/plugin-realtime loaded");
-  },
-
-  async onBeforeAction(_action: string, _args: any, rawCtx?: any): Promise<void> {
-    const sess = sessOf(rawCtx);
-    if (sess?.Runtime) {
-      await arm(sess).catch(() => {});
-    }
-  },
-
-  async onAfterAction(action: string, result: any, rawCtx?: any): Promise<any> {
-    if (action !== "browser_map") return;
-    const sess = sessOf(rawCtx);
-    if (!sess?.Runtime) return;
-    const winMs = typeof rawCtx?.config?.causalWindowMs === "number" ? rawCtx.config.causalWindowMs : 4000;
-    return await tagMap(sess, result, winMs).catch(() => undefined);
+    ctx.logger?.info("@weavetab/plugin-gamer v0.1.0 loaded");
   },
 });
 
-export default realtimePlugin;
-export const plugin = realtimePlugin;
+export default gamerPlugin;
+export const plugin = gamerPlugin;

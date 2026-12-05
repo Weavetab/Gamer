@@ -1,7 +1,7 @@
 {
-  "name": "@weavetab/plugin-realtime",
-  "version": "0.3.0",
-  "description": "Causal age/proximity tags for browser_map, 60Hz in-page reflex rules, canvas entity sampling and a bounded click loop for Weavetab.",
+  "name": "@weavetab/plugin-gamer",
+  "version": "0.1.0",
+  "description": "Official Weavetab local-vision real-time controller plugin powered by Weavetab Gate v2.0 — CLI-first bounded burst playbooks, MCP parity, and universal CDP input for browser and Electron apps.",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -15,40 +15,51 @@
     "dist",
     "weavetab.json",
     "README.md",
-    "AGENTS.md",
     "LICENSE"
   ],
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit",
-    "preflight": "weavetab preflight",
+    "preflight": "weavetab-sdk preflight",
     "test": "node --test test/*.test.mjs",
-    "prepublishOnly": "npm run build"
+    "prepublishOnly": "npm run build && npm run preflight"
   },
   "dependencies": {
-    "@weavetab/sdk": "^2.6.2"
+    "@weavetab/gate": "^2.0.0",
+    "@weavetab/sdk": "^2.6.4"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
-    "chrome-remote-interface": "^0.33.2",
     "typescript": "^5.5.0"
   },
   "keywords": [
     "weavetab",
     "weavetab-plugin",
+    "weavetab-official",
+    "gate",
+    "vision",
+    "realtime",
     "cdp",
-    "canvas",
-    "browser-automation"
+    "electron",
+    "automation"
   ],
   "author": {
-    "name": "fy2ne",
-    "url": "https://fy2ne.me"
+    "name": "Weavetab",
+    "url": "https://weavetab.dev"
   },
   "license": "Apache-2.0",
-  "repository": { "type": "git", "url": "git+https://github.com/Weavetab/Realtime.git" },
-  "bugs": { "url": "https://github.com/Weavetab/Realtime/issues" },
-  "homepage": "https://github.com/Weavetab/Realtime#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Weavetab/Gamer.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Weavetab/Gamer/issues"
+  },
+  "homepage": "https://github.com/Weavetab/Gamer#readme",
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20.19.0"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

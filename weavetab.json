@@ -1,268 +1,290 @@
 {
   "$schema": "https://weavetab.dev/schema/plugin.json",
-  "name": "@weavetab/plugin-realtime",
-  "displayName": "Realtime",
-  "version": "0.3.0",
-  "description": "Causal age/proximity tags for browser_map, 60Hz in-page reflex rules, canvas entity sampling and a bounded click loop.",
+  "name": "@weavetab/plugin-gamer",
+  "displayName": "Gamer",
+  "description": "Local-vision real-time controller powered by Weavetab Gate v2.0 — CLI-first bounded burst playbooks, MCP parity, and universal CDP inputs for 2D/3D/turn-based browser and Electron sessions.",
   "entry": "dist/index.js",
-  "agentsMd": "AGENTS.md",
-  "author": {
-    "name": "fy2ne",
-    "url": "https://fy2ne.me"
-  },
-  "license": "Apache-2.0",
-  "homepage": "https://github.com/Weavetab/Realtime#readme",
-  "repository": "https://github.com/Weavetab/Realtime",
-  "engines": {
-    "weavetab": "^2.6.2",
-    "node": ">=18.0.0"
-  },
-  "environments": [
-    "mcp",
-    "cli",
-    "browser"
+  "instructions": "Two-tier Planner-Actor control using Weavetab Gate v2.0 local ONNX vision/NLI (~8-12 Hz CPU, zero tokens):\n1. You are the strategic planner; Gate is the fast local actor. Write concise visual/text rules ('when' -> 'do') for each bounded burst.\n2. Prefer CLI `weavetab plugin use gamer run --rules '[...]'` for live transition-only stdout streaming without context bloat. Use MCP `gamer_play` when you want the final JPEG frame attached inline to re-plan.\n3. Calibrate labels before bursting with `gamer_decide` (or `weavetab plugin use gamer decide --choices ...`). Use `gamer_act` / `act` for single holds, clicks, drags, or camera turns.\n4. Supports browser tabs and Electron apps, pixel or 0..1 normalized coordinates, selector `clip` (e.g. 'canvas' or '#board'), optional `text_selector` for HUD/DOM NLI, `stop_if` interrupts, and `yield` rules.",
+  "tags": [
+    "Gamer",
+    "Vision",
+    "Gate",
+    "Realtime",
+    "Electron",
+    "CDP",
+    "Official"
   ],
-  "keywords": [
-    "weavetab",
-    "weavetab-plugin",
-    "cdp",
-    "canvas",
-    "browser-automation"
-  ],
+  "links": {
+    "github": "https://github.com/Weavetab/Gamer",
+    "npm": "https://www.npmjs.com/package/@weavetab/plugin-gamer"
+  },
   "defaultConfig": {
-    "causalWindowMs": 4000
+    "defaultIntervalMs": 100,
+    "defaultSteps": 30,
+    "minConfidence": 0.45,
+    "jpegQuality": 65
   },
   "permissions": {
     "cdp": {
       "evaluate": true,
+      "screenshot": true,
       "input": true,
-      "reason": "Installs the in-page MutationObserver, hooks Canvas2D/rAF, and dispatches click/key events."
+      "reason": "Captures fast viewport/selector screenshots, reads optional HUD text or canvas focus/pointer-lock state, and dispatches keyboard/mouse/drag/camera inputs."
     },
     "tools": {
       "add": true,
-      "reason": "Registers realtime_canvas, realtime_reflex, realtime_autopilot, and realtime_status."
+      "reason": "Registers gamer_play, gamer_decide, and gamer_act MCP tools."
     },
     "commands": {
       "add": true,
-      "reason": "Registers status and reflex-clear CLI commands."
+      "reason": "Registers run, decide, and act CLI commands with live transition streaming."
     },
     "prompts": {
       "add": true,
-      "reason": "Registers the /realtime_watch prompt utility."
+      "reason": "Registers the /gamer_playbook prompt utility."
     },
-    "resources": {
-      "add": true,
-      "reason": "Registers the @realtime_feed resource utility."
-    },
-    "hooks": {
-      "onBeforeAction": true,
-      "onAfterAction": true,
-      "reason": "Arms the in-page mutation probe before actions and tags newly added nodes in browser_map output."
-    },
-    "network": {
-      "domains": [
-        "127.0.0.1",
-        "localhost"
-      ],
-      "reason": "Allows realtime_autopilot to query an optional local OpenAI-compatible model endpoint."
+    "config": {
+      "read": true,
+      "write": true,
+      "reason": "Reads default burst interval, step budget, confidence threshold, and JPEG quality."
     }
   },
   "commands": [
     {
-      "name": "status",
-      "description": "Read the in-page realtime probe state, canvas frame counter, and active 60Hz reflex rules.",
-      "usage": "weavetab plugin use realtime status [--wait_ms <ms>]",
+      "name": "run",
+      "description": "Run a bounded real-time Gate v2.0 vision/NLI playbook loop and stream transition-only progress lines to stdout.",
+      "usage": "weavetab plugin use gamer run --rules '[{\"when\":\"...\",\"do\":{\"type\":\"hold\",\"keys\":[\"w\"]}}]' [--steps 30] [--interval_ms 100] [--clip canvas] [--stop_if \"...\"] [--save_frame out.jpg]",
       "requiresSession": true,
-      "options": [
-        {
-          "name": "wait_ms",
-          "type": "number",
-          "description": "Block up to wait_ms until active reflexes finish",
-          "required": false
+      "parameters": {
+        "type": "object",
+        "required": ["rules"],
+        "properties": {
+          "rules": {
+            "description": "Playbook rules array (or JSON string) mapping 'when' conditions to 'do' actions."
+          },
+          "steps": {
+            "type": "number",
+            "description": "Maximum decision ticks (1-200, default 30)."
+          },
+          "max_ms": {
+            "type": "number",
+            "description": "Maximum wall-clock burst duration in ms (200-30000, default 6000)."
+          },
+          "interval_ms": {
+            "type": "number",
+            "description": "Target loop interval in ms (50-2000, default 100)."
+          },
+          "min_conf": {
+            "type": "number",
+            "description": "Minimum Gate confidence threshold (0-1, default 0.45)."
+          },
+          "yield_on_low_conf": {
+            "type": "number",
+            "description": "Pause burst after N consecutive low-confidence ticks."
+          },
+          "stop_if": {
+            "type": "string",
+            "description": "Optional Gate yes/no interrupt condition evaluated during the burst."
+          },
+          "stop_conf": {
+            "type": "number",
+            "description": "Confidence required for stop_if (0-1, default 0.65)."
+          },
+          "stop_check_every": {
+            "type": "number",
+            "description": "Evaluate stop_if every N ticks (1-20, default 1)."
+          },
+          "clip": {
+            "description": "CSS selector string (e.g. 'canvas') or {x, y, w, h} crop rect (pixels or 0..1 normalized)."
+          },
+          "text_selector": {
+            "type": "string",
+            "description": "Optional DOM selector to evaluate via Gate text NLI instead of vision."
+          },
+          "focus": {
+            "description": "CSS selector to focus before running, or false to skip auto-focusing the largest canvas."
+          },
+          "quality": {
+            "type": "number",
+            "description": "JPEG screenshot quality (25-95, default 65)."
+          },
+          "save_frame": {
+            "type": "string",
+            "description": "Optional file path to save the final JPEG screenshot after the burst."
+          }
         }
-      ]
+      }
     },
     {
-      "name": "reflex-clear",
-      "description": "Clear all active 60Hz reflex rules on the active browser tab via CLI.",
-      "usage": "weavetab plugin use realtime reflex-clear",
+      "name": "decide",
+      "description": "Capture a single frame (or selector text) and evaluate Gate v2.0 decide, yes/no, or ordered score.",
+      "usage": "weavetab plugin use gamer decide --choices '[\"a\",\"b\"]' | --ask \"...\" | --levels '[\"low\",\"high\"]' [--clip canvas]",
       "requiresSession": true,
-      "options": []
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "choices": {
+            "description": "2-64 candidate labels (array or JSON string) for Gate decide."
+          },
+          "ask": {
+            "type": "string",
+            "description": "Declarative statement for Gate yesNo."
+          },
+          "levels": {
+            "description": "2-64 ordered rubric levels (array or JSON string) for Gate score."
+          },
+          "clip": {
+            "description": "Optional CSS selector or {x, y, w, h} crop rect."
+          },
+          "text_selector": {
+            "type": "string",
+            "description": "Optional DOM selector to score via text NLI instead of screenshot vision."
+          },
+          "quality": {
+            "type": "number",
+            "description": "JPEG quality (25-95, default 65)."
+          },
+          "save_frame": {
+            "type": "string",
+            "description": "Optional path to write the captured JPEG frame."
+          }
+        }
+      }
     },
     {
-      "name": "autopilot",
-      "description": "Run bounded in-page autopilot toward a goal directly via CLI.",
-      "usage": "weavetab plugin use realtime autopilot --goal <text> [--max_steps <n>]",
+      "name": "act",
+      "description": "Dispatch an immediate CDP keyboard, mouse, drag, or camera-look action on the active tab or Electron window.",
+      "usage": "weavetab plugin use gamer act --type tap|hold|click|mouse_hold|drag|look --keys '[\"w\"]' [--x 0.5] [--y 0.5]",
       "requiresSession": true,
-      "options": [
-        {
-          "name": "goal",
-          "type": "string",
-          "description": "Natural language click goal",
-          "required": true
-        },
-        {
-          "name": "max_steps",
-          "type": "number",
-          "description": "Maximum click steps (default 5)",
-          "required": false
-        },
-        {
-          "name": "stop_when_text",
-          "type": "string",
-          "description": "Stop when this text appears",
-          "required": false
+      "parameters": {
+        "type": "object",
+        "required": ["type"],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": ["hold", "tap", "click", "mouse_hold", "drag", "look", "idle", "yield"],
+            "description": "Input action kind."
+          },
+          "keys": {
+            "description": "Keys array or JSON/comma list for tap/hold (e.g. ['w','Space'])."
+          },
+          "button": {
+            "type": "string",
+            "enum": ["left", "right", "middle"],
+            "description": "Mouse button."
+          },
+          "x": { "type": "number", "description": "Pixel or 0..1 normalized X coordinate." },
+          "y": { "type": "number", "description": "Pixel or 0..1 normalized Y coordinate." },
+          "x1": { "type": "number", "description": "Drag start X (pixel or 0..1)." },
+          "y1": { "type": "number", "description": "Drag start Y (pixel or 0..1)." },
+          "x2": { "type": "number", "description": "Drag end X (pixel or 0..1)." },
+          "y2": { "type": "number", "description": "Drag end Y (pixel or 0..1)." },
+          "dx": { "type": "number", "description": "Relative pointer delta X for look." },
+          "dy": { "type": "number", "description": "Relative pointer delta Y for look." },
+          "steps": { "type": "number", "description": "Interpolation steps for drag/look." },
+          "hold_ms": { "type": "number", "description": "Hold duration in ms." },
+          "focus": { "description": "Optional selector to focus before input, or false to skip." }
         }
-      ]
+      }
     }
   ],
   "prompts": [
     {
-      "name": "realtime_watch",
-      "description": "Snapshot live DOM mutations, active reflexes, and Canvas2D entities, then guide the agent to wire a 60Hz reflex rule.",
-      "arguments": [
-        {
-          "name": "goal",
-          "description": "What the reflex should watch for and do",
-          "required": true
-        },
-        {
-          "name": "mode",
-          "description": "Trigger mode (auto, dom, canvas)",
-          "required": false
-        }
-      ]
-    }
-  ],
-  "resources": [
-    {
-      "name": "realtime_canvas_feed",
-      "uri": "realtime://canvas",
-      "description": "Live snapshot of Canvas2D draw counts, rAF frame rate, and active moving entity bounding boxes.",
-      "mimeType": "application/json"
-    },
-    {
-      "name": "realtime_feed",
-      "uri": "realtime://feed",
-      "description": "Live snapshot of newly mutated DOM elements (with click distance), active 60Hz reflex rules, and tracked Canvas2D entities.",
-      "mimeType": "application/json"
-    }
-  ],
-  "tools": [
-    {
-      "name": "realtime_canvas",
-      "description": "Records Canvas2D draw calls across requestAnimationFrame ticks and returns moving/static entities with bounding boxes and px/frame velocity.",
-      "inputSchema": {
-        "type": "object",
-        "properties": {
-          "action": {
-            "type": "string",
-            "enum": [
-              "sample",
-              "attach",
-              "detach"
-            ],
-            "description": "sample (default), attach, or detach"
-          },
-          "frames": {
-            "type": "number",
-            "description": "Frames to sample (2-15, default 6)"
-          }
-        }
-      }
-    },
-    {
-      "name": "realtime_reflex",
-      "description": "Registers, removes, lists, or clears in-page 60Hz requestAnimationFrame rules that click or press keys on DOM or Canvas2D triggers without an LLM round-trip.",
-      "inputSchema": {
-        "type": "object",
-        "properties": {
-          "action": {
-            "type": "string",
-            "enum": [
-              "add",
-              "remove",
-              "list",
-              "clear"
-            ],
-            "description": "Operation to perform"
-          },
-          "id": {
-            "type": "string",
-            "description": "Rule identifier"
-          },
-          "when": {
-            "type": "object",
-            "description": "DOM selector or Canvas2D expression trigger"
-          },
-          "do": {
-            "type": "object",
-            "description": "Response action (click, click_xy, key, js)"
-          },
-          "cooldown_ms": {
-            "type": "number",
-            "description": "Minimum ms between firings (default 100)"
-          },
-          "max_hits": {
-            "type": "number",
-            "description": "Auto-stop after N hits (default 50)"
-          },
-          "ttl_ms": {
-            "type": "number",
-            "description": "Rule lifetime in ms (default 30000)"
-          },
-          "stop_selector": {
-            "type": "string",
-            "description": "Selector that halts the rule when present"
-          }
-        },
-        "required": [
-          "action"
-        ]
-      }
-    },
-    {
-      "name": "realtime_autopilot",
-      "description": "Runs a bounded in-page click loop toward a short goal ('accept cookies', 'continue') with causal age/dialog scoring and optional local model pick.",
-      "inputSchema": {
+      "name": "gamer_playbook",
+      "description": "Inspect viewport dimensions and active canvas/focus state, then guide writing a Playbook rule set for CLI `run` or MCP `gamer_play`.",
+      "arguments": {
         "type": "object",
         "properties": {
           "goal": {
             "type": "string",
-            "description": "Short natural-language click goal"
-          },
-          "max_steps": {
-            "type": "number",
-            "description": "Maximum clicks (default 8, max 25)"
-          },
-          "stop_when_selector": {
-            "type": "string",
-            "description": "Stop when selector becomes visible"
-          },
-          "stop_when_text": {
-            "type": "string",
-            "description": "Stop when body text contains string"
-          },
-          "stop_when_url": {
-            "type": "string",
-            "description": "Stop when URL matches regex"
+            "description": "Short description of the mission or interactive task."
           }
-        },
-        "required": [
-          "goal"
-        ]
+        }
+      }
+    }
+  ],
+  "tools": [
+    {
+      "name": "gamer_play",
+      "description": "Runs a bounded ~8-12 Hz local Gate v2.0 vision/NLI playbook loop and returns compacted Run-Length Encoded transitions plus an optional final JPEG frame for LLM re-planning.",
+      "requiresSession": true,
+      "inputSchema": {
+        "type": "object",
+        "required": ["rules"],
+        "properties": {
+          "rules": {
+            "type": "array",
+            "description": "Playbook rules mapping 'when' conditions to 'do' actions.",
+            "items": {
+              "type": "object",
+              "required": ["when", "do"],
+              "properties": {
+                "when": { "type": "string" },
+                "do": { "type": "object" },
+                "min_conf": { "type": "number" },
+                "yield": { "type": "boolean" },
+                "cooldown_ms": { "type": "number" }
+              }
+            }
+          },
+          "steps": { "type": "number", "description": "Max decision ticks (1-200, default 30)." },
+          "max_ms": { "type": "number", "description": "Max burst duration in ms (200-30000, default 6000)." },
+          "interval_ms": { "type": "number", "description": "Loop interval in ms (50-2000, default 100)." },
+          "min_conf": { "type": "number", "description": "Minimum confidence (0-1, default 0.45)." },
+          "yield_on_low_conf": { "type": "number", "description": "Stop after N consecutive low-confidence ticks." },
+          "stop_if": { "type": "string", "description": "Optional Gate yesNo stop condition." },
+          "stop_conf": { "type": "number", "description": "Confidence threshold for stop_if (default 0.65)." },
+          "stop_check_every": { "type": "number", "description": "Check stop_if every N ticks (default 1)." },
+          "clip": { "description": "CSS selector string or {x, y, w, h} crop rect." },
+          "text_selector": { "type": "string", "description": "Optional DOM selector for Gate text NLI mode." },
+          "focus": { "description": "Selector to focus before starting, or false to skip." },
+          "quality": { "type": "number", "description": "JPEG screenshot quality (25-95, default 65)." },
+          "return_frame": { "type": "boolean", "description": "Attach final JPEG frame inline (default true)." }
+        }
       }
     },
     {
-      "name": "realtime_status",
-      "description": "Returns the live state of the in-page probe, Canvas2D spy, and active 60Hz reflex rules. Optionally waits until reflexes complete.",
+      "name": "gamer_decide",
+      "description": "Evaluates a single live frame (or selector text) using Gate v2.0 decide, yesNo, or score to calibrate labels or check state without burning LLM vision tokens.",
+      "requiresSession": true,
       "inputSchema": {
         "type": "object",
         "properties": {
-          "wait_ms": {
-            "type": "number",
-            "description": "Wait up to wait_ms (max 30000) for active reflexes to finish"
-          }
+          "choices": { "type": "array", "items": { "type": "string" }, "description": "2-64 choice labels." },
+          "ask": { "type": "string", "description": "Statement for Gate yesNo." },
+          "levels": { "type": "array", "items": { "type": "string" }, "description": "2-64 ordered rubric levels." },
+          "clip": { "description": "Optional CSS selector or {x, y, w, h} crop rect." },
+          "text_selector": { "type": "string", "description": "Optional DOM selector for Gate text NLI." },
+          "quality": { "type": "number", "description": "JPEG quality (25-95, default 65)." },
+          "return_frame": { "type": "boolean", "description": "Attach captured JPEG frame inline (default false)." }
+        }
+      }
+    },
+    {
+      "name": "gamer_act",
+      "description": "Dispatches an immediate keyboard, mouse click/hold, drag, or pointer-lock look input via CDP.",
+      "requiresSession": true,
+      "inputSchema": {
+        "type": "object",
+        "required": ["type"],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": ["hold", "tap", "click", "mouse_hold", "drag", "look", "idle", "yield"]
+          },
+          "keys": { "type": "array", "items": { "type": "string" } },
+          "button": { "type": "string", "enum": ["left", "right", "middle"] },
+          "x": { "type": "number" },
+          "y": { "type": "number" },
+          "x1": { "type": "number" },
+          "y1": { "type": "number" },
+          "x2": { "type": "number" },
+          "y2": { "type": "number" },
+          "dx": { "type": "number" },
+          "dy": { "type": "number" },
+          "steps": { "type": "number" },
+          "hold_ms": { "type": "number" },
+          "focus": { "description": "Optional selector to focus before input, or false to skip." }
         }
       }
     }
